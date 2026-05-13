@@ -4,15 +4,23 @@ import com.example.mathapi.model.MathRequest;
 import com.example.mathapi.model.MathResponse;
 import com.example.mathapi.service.MathService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.Statement;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/math")
@@ -21,8 +29,9 @@ public class MathController {
     @Autowired
     private MathService mathService;
 
-    // VULNERABILITY 1: Hardcoded database password (BLOCKER)
-    private static final String DB_PASSWORD = "SuperSecret123!";
+    // FIXED: Using environment variable instead of hardcoded password
+    @Value("${db.password:}")
+    private String dbPassword;
 
     /**
      * Validates the request object
@@ -85,40 +94,66 @@ public class MathController {
         }
     }
 
-    // VULNERABILITY 2: SQL Injection (BLOCKER)
-    // BUG 1: Resource leak - Connection not closed (BLOCKER)
+    // FIXED: SQL Injection prevented using PreparedStatement
+    // FIXED: Resource leak prevented using try-with-resources
     @GetMapping("/history/{userId}")
     public ResponseEntity<?> getHistory(@PathVariable String userId) {
-        try {
-            Connection conn = DriverManager.getConnection(
+        // Use try-with-resources to ensure proper resource cleanup
+        try (Connection conn = DriverManager.getConnection(
                 "jdbc:mysql://localhost:3306/mathdb",
                 "root",
-                DB_PASSWORD
-            );
-            Statement stmt = conn.createStatement();
-            // SQL Injection vulnerability - user input directly in query
-            String query = "SELECT * FROM calculations WHERE user_id = '" + userId + "'";
-            stmt.executeQuery(query);
+                dbPassword);
+             PreparedStatement stmt = conn.prepareStatement("SELECT * FROM calculations WHERE user_id = ?")) {
 
-            Map<String, String> response = new HashMap<>();
-            response.put("message", "History retrieved for user: " + userId);
-            return ResponseEntity.ok(response);
-            // BUG: Connection and Statement never closed - resource leak
+            // Use parameterized query to prevent SQL injection
+            stmt.setString(1, userId);
+
+            try (ResultSet rs = stmt.executeQuery()) {
+                Map<String, String> response = new HashMap<>();
+                response.put("message", "History retrieved for user: " + userId);
+                return ResponseEntity.ok(response);
+            }
         } catch (Exception e) {
             return createErrorResponse("Database error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }
 
-    // VULNERABILITY 3: Command Injection (BLOCKER)
+    // FIXED: Command Injection prevented by validating input and using safe file operations
     @GetMapping("/export/{filename}")
     public ResponseEntity<?> exportResults(@PathVariable String filename) {
         try {
-            // Command injection vulnerability - user input in OS command
-            Runtime.getRuntime().exec("cat /var/log/math/" + filename + ".log");
+            // Validate filename to prevent directory traversal and command injection
+            // Only allow alphanumeric characters, hyphens, and underscores
+            if (!Pattern.matches("^[a-zA-Z0-9_-]+$", filename)) {
+                return createErrorResponse("Invalid filename format", HttpStatus.BAD_REQUEST);
+            }
+
+            // Use safe file operations instead of Runtime.exec
+            Path logPath = Paths.get("/var/log/math", filename + ".log");
+
+            // Prevent directory traversal by checking the resolved path
+            Path basePath = Paths.get("/var/log/math").toAbsolutePath().normalize();
+            Path resolvedPath = logPath.toAbsolutePath().normalize();
+
+            if (!resolvedPath.startsWith(basePath)) {
+                return createErrorResponse("Invalid file path", HttpStatus.BAD_REQUEST);
+            }
+
+            // Check if file exists
+            File logFile = resolvedPath.toFile();
+            if (!logFile.exists() || !logFile.isFile()) {
+                return createErrorResponse("Log file not found", HttpStatus.NOT_FOUND);
+            }
+
+            // Read file safely using Java NIO (instead of executing shell commands)
+            String content = Files.readString(resolvedPath);
 
             Map<String, String> response = new HashMap<>();
             response.put("message", "Export completed for: " + filename);
+            response.put("fileSize", String.valueOf(logFile.length()));
             return ResponseEntity.ok(response);
+        } catch (IOException e) {
+            return createErrorResponse("File read error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         } catch (Exception e) {
             return createErrorResponse("Export error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         }
