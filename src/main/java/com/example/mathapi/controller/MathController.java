@@ -4,13 +4,15 @@ import com.example.mathapi.model.MathRequest;
 import com.example.mathapi.model.MathResponse;
 import com.example.mathapi.service.MathService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.Statement;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -21,8 +23,15 @@ public class MathController {
     @Autowired
     private MathService mathService;
 
-    // VULNERABILITY 1: Hardcoded database password (BLOCKER)
-    private static final String DB_PASSWORD = "SuperSecret123!";
+    // Database credentials from environment/configuration
+    @Value("${db.url:jdbc:mysql://localhost:3306/mathdb}")
+    private String dbUrl;
+
+    @Value("${db.username:root}")
+    private String dbUsername;
+
+    @Value("${db.password:}")
+    private String dbPassword;
 
     /**
      * Validates the request object
@@ -85,43 +94,42 @@ public class MathController {
         }
     }
 
-    // VULNERABILITY 2: SQL Injection (BLOCKER)
-    // BUG 1: Resource leak - Connection not closed (BLOCKER)
+    // Fixed: SQL Injection and resource leak vulnerabilities
     @GetMapping("/history/{userId}")
     public ResponseEntity<?> getHistory(@PathVariable String userId) {
-        try {
-            Connection conn = DriverManager.getConnection(
-                "jdbc:mysql://localhost:3306/mathdb",
-                "root",
-                DB_PASSWORD
-            );
-            Statement stmt = conn.createStatement();
-            // SQL Injection vulnerability - user input directly in query
-            String query = "SELECT * FROM calculations WHERE user_id = '" + userId + "'";
-            stmt.executeQuery(query);
+        // Use try-with-resources to ensure proper resource cleanup
+        try (Connection conn = DriverManager.getConnection(dbUrl, dbUsername, dbPassword);
+             PreparedStatement stmt = conn.prepareStatement("SELECT * FROM calculations WHERE user_id = ?")) {
 
-            Map<String, String> response = new HashMap<>();
-            response.put("message", "History retrieved for user: " + userId);
-            return ResponseEntity.ok(response);
-            // BUG: Connection and Statement never closed - resource leak
+            // Use PreparedStatement with parameterized query to prevent SQL injection
+            stmt.setString(1, userId);
+
+            try (ResultSet rs = stmt.executeQuery()) {
+                Map<String, String> response = new HashMap<>();
+                response.put("message", "History retrieved for user: " + userId);
+                return ResponseEntity.ok(response);
+            }
         } catch (Exception e) {
             return createErrorResponse("Database error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }
 
-    // VULNERABILITY 3: Command Injection (BLOCKER)
+    // Fixed: Command injection vulnerability removed
+    // This endpoint has been disabled for security reasons
+    // If file export is needed, implement secure file reading without shell commands
     @GetMapping("/export/{filename}")
     public ResponseEntity<?> exportResults(@PathVariable String filename) {
-        try {
-            // Command injection vulnerability - user input in OS command
-            Runtime.getRuntime().exec("cat /var/log/math/" + filename + ".log");
-
-            Map<String, String> response = new HashMap<>();
-            response.put("message", "Export completed for: " + filename);
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            return createErrorResponse("Export error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+        // Validate filename to prevent path traversal
+        if (filename == null || filename.contains("..") || filename.contains("/") || filename.contains("\\")) {
+            return createErrorResponse("Invalid filename", HttpStatus.BAD_REQUEST);
         }
+
+        // Instead of executing shell commands, return a message that this feature is disabled
+        // In a real implementation, you would use secure file I/O operations
+        Map<String, String> response = new HashMap<>();
+        response.put("message", "Export feature is currently disabled for security reasons");
+        response.put("filename", filename);
+        return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED).body(response);
     }
 
     /**
